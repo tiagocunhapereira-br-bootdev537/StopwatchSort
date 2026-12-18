@@ -1,7 +1,5 @@
 # Stopwatch Sort
 
-<img width="1115" height="628" alt="image" src="https://github.com/user-attachments/assets/4c7d2b0d-961f-4595-9ef5-ecfc996094f2" />
-
 **Stopwatch Sort** is a deterministic, $O(n)$ rank-placement sorting engine for JavaScript and Node.js. Originally designed around direct finish-line rank assignment without element swaps, its production architecture combines IEEE-754 bit manipulation, L1/L2 cache-aligned histograms, and lock-free `SharedArrayBuffer` worker pools.
 
 ## Architecture Tiers

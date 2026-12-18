@@ -5,7 +5,9 @@
   "main": "stopwatchSort.js",
   "types": "stopwatchSort.d.ts",
   "scripts": {
-    "benchmark": "node benchmarkStopwatchSort.js"
+    "benchmark": "node benchmarkStopwatchSort.js",
+    "tests": "node runTests.js",
+    "clean": "node clean.js"
   },
   "keywords": [
     "sorting",

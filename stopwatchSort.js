@@ -1,98 +1,190 @@
 /*
- * Stopwatch Sort - Hybrid Multi-Core Radix-Rank Sorting Engine
+ * Stopwatch Sort
  * Copyright (c) 2026 Tiago
  * Licensed under the MIT License.
  */
-const { Worker, isMainThread, workerData } = require("worker_threads");
+const { Worker, isMainThread, workerData, parentPort } = require("worker_threads");
 const os = require("os");
 
-// Mode 0: Float32Array, Mode 1: Int32Array, Mode 2: Uint32Array
 if (!isMainThread) {
-  const { controlSab, dataSab, workerId, numWorkers, sharedCapacity } = workerData;
+  const { controlSab, dataSab: initSab, workerId, numWorkers, sharedCapacity: initCap } = workerData;
   const control = new Int32Array(controlSab);
-  const localHist = new Int32Array(dataSab, sharedCapacity * 8 + workerId * 262144, 65536);
+
+  let dataSab = initSab;
+  let sharedCapacity = initCap;
+  let localHist = new Int32Array(dataSab, sharedCapacity * 8 + workerId * 262144, 65536);
+  let fullBufA = new Uint32Array(dataSab, 0, sharedCapacity);
+  let fullBufB = new Uint32Array(dataSab, sharedCapacity * 4, sharedCapacity);
+
+  const SPIN_LIMIT = 4096;
   let lastSignal = 0;
 
-  while (true) {
-    Atomics.wait(control, 0, lastSignal);
-    lastSignal = Atomics.load(control, 0);
+  parentPort.on("message", (msg) => {
+    dataSab = msg.dataSab;
+    sharedCapacity = msg.sharedCapacity;
+    localHist = new Int32Array(dataSab, sharedCapacity * 8 + workerId * 262144, 65536);
+    fullBufA = new Uint32Array(dataSab, 0, sharedCapacity);
+    fullBufB = new Uint32Array(dataSab, sharedCapacity * 4, sharedCapacity);
+    Atomics.add(control, 5, 1);
+    setImmediate(runLoop);
+  });
 
-    const taskType = control[1];
-    const length = control[2];
-    const restoreSign = control[4];
-    const direction = control[6];
-    const typeMode = control[7];
-
-    const chunkSize = Math.ceil(length / numWorkers);
-    const start = Math.min(workerId * chunkSize, length);
-    const end = Math.min(start + chunkSize, length);
-
-    const bufA = new Uint32Array(dataSab, 0, length);
-    const bufB = new Uint32Array(dataSab, length * 4, length);
-    const srcBits = direction === 0 ? bufA : bufB;
-    const dstBits = direction === 0 ? bufB : bufA;
-
-    if (taskType === 1) {
-      localHist.fill(0);
-      if (typeMode === 0) {
-        for (let i = start; i < end; i++) {
-          let b = srcBits[i];
-          if ((b & 0x7fffffff) > 0x7f800000) b = 0x7fc00000;
-          b ^= (b & 0x80000000) ? 0xffffffff : 0x80000000;
-          srcBits[i] = b;
-          localHist[b & 0xffff]++;
+  function runLoop() {
+    while (true) {
+      let signal = Atomics.load(control, 0);
+      if (signal === lastSignal) {
+        let spins = 0;
+        while (spins < SPIN_LIMIT) {
+          signal = Atomics.load(control, 0);
+          if (signal !== lastSignal) break;
+          spins++;
         }
-      } else if (typeMode === 1) {
-        for (let i = start; i < end; i++) {
-          const b = srcBits[i] ^ 0x80000000;
-          srcBits[i] = b;
-          localHist[b & 0xffff]++;
-        }
-      } else {
-        for (let i = start; i < end; i++) {
-          localHist[srcBits[i] & 0xffff]++;
+        if (signal === lastSignal) {
+          Atomics.wait(control, 0, lastSignal);
+          signal = Atomics.load(control, 0);
         }
       }
-    } else if (taskType === 2) {
-      localHist.fill(0);
-      for (let i = start; i < end; i++) {
-        localHist[srcBits[i] >>> 16]++;
-      }
-    } else if (taskType === 3) {
-      if (restoreSign === 0 || typeMode === 2) {
-        for (let i = start; i < end; i++) {
-          const b = srcBits[i];
-          dstBits[localHist[b >>> (restoreSign ? 16 : 0) & 0xffff]++] = b;
-        }
-      } else if (typeMode === 1) {
-        for (let i = start; i < end; i++) {
-          const b = srcBits[i];
-          dstBits[localHist[b >>> 16]++] = b ^ 0x80000000;
-        }
-      } else {
-        for (let i = start; i < end; i++) {
-          const b = srcBits[i];
-          dstBits[localHist[b >>> 16]++] =
-            b ^ ((b & 0x80000000) ? 0x80000000 : 0xffffffff);
-        }
-      }
-    } else if (taskType === 4) {
-      if (typeMode === 0) {
-        for (let i = start; i < end; i++) {
-          const b = srcBits[i];
-          srcBits[i] = b ^ ((b & 0x80000000) ? 0x80000000 : 0xffffffff);
-        }
-      } else if (typeMode === 1) {
-        for (let i = start; i < end; i++) {
-          srcBits[i] ^= 0x80000000;
-        }
-      }
-    }
+      lastSignal = signal;
 
-    if (Atomics.add(control, 5, 1) + 1 === numWorkers) {
-      Atomics.notify(control, 5);
+      const taskType = control[1];
+      if (taskType === -1) {
+        return;
+      }
+
+      const length = control[2];
+      const restoreSign = control[4];
+      const direction = control[6];
+      const typeMode = control[7];
+
+      const perWorker = Math.ceil(length / numWorkers);
+      const start = Math.min(workerId * perWorker, length);
+      const end = Math.min(start + perWorker, length);
+      const unrollEnd = start + ((end - start) & ~3);
+
+      const srcBits = direction === 0 ? fullBufA : fullBufB;
+      const dstBits = direction === 0 ? fullBufB : fullBufA;
+
+      if (taskType === 1) {
+        localHist.fill(0);
+        let i = start;
+
+        if (typeMode === 0) {
+          for (; i < unrollEnd; i += 4) {
+            let b0 = srcBits[i];
+            let b1 = srcBits[i + 1];
+            let b2 = srcBits[i + 2];
+            let b3 = srcBits[i + 3];
+
+            if ((b0 & 0x7fffffff) > 0x7f800000) b0 = 0x7fc00000;
+            if ((b1 & 0x7fffffff) > 0x7f800000) b1 = 0x7fc00000;
+            if ((b2 & 0x7fffffff) > 0x7f800000) b2 = 0x7fc00000;
+            if ((b3 & 0x7fffffff) > 0x7f800000) b3 = 0x7fc00000;
+
+            b0 ^= (b0 & 0x80000000) ? 0xffffffff : 0x80000000;
+            b1 ^= (b1 & 0x80000000) ? 0xffffffff : 0x80000000;
+            b2 ^= (b2 & 0x80000000) ? 0xffffffff : 0x80000000;
+            b3 ^= (b3 & 0x80000000) ? 0xffffffff : 0x80000000;
+
+            srcBits[i] = b0;
+            srcBits[i + 1] = b1;
+            srcBits[i + 2] = b2;
+            srcBits[i + 3] = b3;
+
+            localHist[b0 & 0xffff]++;
+            localHist[b1 & 0xffff]++;
+            localHist[b2 & 0xffff]++;
+            localHist[b3 & 0xffff]++;
+          }
+          for (; i < end; i++) {
+            let b = srcBits[i];
+            if ((b & 0x7fffffff) > 0x7f800000) b = 0x7fc00000;
+            b ^= (b & 0x80000000) ? 0xffffffff : 0x80000000;
+            srcBits[i] = b;
+            localHist[b & 0xffff]++;
+          }
+        } else if (typeMode === 1) {
+          for (; i < unrollEnd; i += 4) {
+            const b0 = srcBits[i] ^ 0x80000000;
+            const b1 = srcBits[i + 1] ^ 0x80000000;
+            const b2 = srcBits[i + 2] ^ 0x80000000;
+            const b3 = srcBits[i + 3] ^ 0x80000000;
+
+            srcBits[i] = b0;
+            srcBits[i + 1] = b1;
+            srcBits[i + 2] = b2;
+            srcBits[i + 3] = b3;
+
+            localHist[b0 & 0xffff]++;
+            localHist[b1 & 0xffff]++;
+            localHist[b2 & 0xffff]++;
+            localHist[b3 & 0xffff]++;
+          }
+          for (; i < end; i++) {
+            const b = srcBits[i] ^ 0x80000000;
+            srcBits[i] = b;
+            localHist[b & 0xffff]++;
+          }
+        } else {
+          for (; i < unrollEnd; i += 4) {
+            localHist[srcBits[i] & 0xffff]++;
+            localHist[srcBits[i + 1] & 0xffff]++;
+            localHist[srcBits[i + 2] & 0xffff]++;
+            localHist[srcBits[i + 3] & 0xffff]++;
+          }
+          for (; i < end; i++) {
+            localHist[srcBits[i] & 0xffff]++;
+          }
+        }
+      } else if (taskType === 2) {
+        localHist.fill(0);
+        let i = start;
+        for (; i < unrollEnd; i += 4) {
+          localHist[srcBits[i] >>> 16]++;
+          localHist[srcBits[i + 1] >>> 16]++;
+          localHist[srcBits[i + 2] >>> 16]++;
+          localHist[srcBits[i + 3] >>> 16]++;
+        }
+        for (; i < end; i++) {
+          localHist[srcBits[i] >>> 16]++;
+        }
+      } else if (taskType === 3) {
+        if (restoreSign === 0 || typeMode === 2) {
+          const shift = restoreSign ? 16 : 0;
+          for (let i = start; i < end; i++) {
+            const b = srcBits[i];
+            dstBits[localHist[(b >>> shift) & 0xffff]++] = b;
+          }
+        } else if (typeMode === 1) {
+          for (let i = start; i < end; i++) {
+            const b = srcBits[i];
+            dstBits[localHist[b >>> 16]++] = b ^ 0x80000000;
+          }
+        } else {
+          for (let i = start; i < end; i++) {
+            const b = srcBits[i];
+            dstBits[localHist[b >>> 16]++] = b ^ ((b & 0x80000000) ? 0x80000000 : 0xffffffff);
+          }
+        }
+      } else if (taskType === 4) {
+        if (typeMode === 0) {
+          for (let i = start; i < end; i++) {
+            const b = srcBits[i];
+            srcBits[i] = b ^ ((b & 0x80000000) ? 0x80000000 : 0xffffffff);
+          }
+        } else if (typeMode === 1) {
+          for (let i = start; i < end; i++) {
+            srcBits[i] ^= 0x80000000;
+          }
+        }
+      }
+
+      if (Atomics.add(control, 5, 1) + 1 === numWorkers) {
+        Atomics.notify(control, 5);
+      }
     }
   }
+
+  runLoop();
 } else {
   const StopwatchSort = (() => {
     const SMALL_THRESHOLD = 2_048;
@@ -129,17 +221,10 @@ if (!isMainThread) {
       if (!workers) {
         controlSab = new SharedArrayBuffer(32);
         control = new Int32Array(controlSab);
-        workers = [];
-      }
-      if (sharedCapacity < length) {
         sharedCapacity = length;
         dataSab = new SharedArrayBuffer(length * 8 + NUM_WORKERS * 262144);
-
-        for (const w of workers) w.terminate();
-        workers = [];
+        workers = new Array(NUM_WORKERS);
         workerHistViews = new Array(NUM_WORKERS);
-
-        Atomics.store(control, 0, 0);
 
         for (let id = 0; id < NUM_WORKERS; id++) {
           workerHistViews[id] = new Int32Array(dataSab, sharedCapacity * 8 + id * 262144, 65536);
@@ -147,10 +232,33 @@ if (!isMainThread) {
             workerData: { controlSab, dataSab, workerId: id, numWorkers: NUM_WORKERS, sharedCapacity },
           });
           worker.unref();
-          workers.push(worker);
+          workers[id] = worker;
         }
+        return;
+      }
+
+      if (sharedCapacity < length) {
+        sharedCapacity = length;
+        dataSab = new SharedArrayBuffer(length * 8 + NUM_WORKERS * 262144);
+        workerHistViews = new Array(NUM_WORKERS);
+
+        Atomics.store(control, 1, -1);
+        Atomics.store(control, 5, 0);
+        Atomics.add(control, 0, 1);
+        Atomics.notify(control, 0);
+
+        for (let id = 0; id < NUM_WORKERS; id++) {
+          workerHistViews[id] = new Int32Array(dataSab, sharedCapacity * 8 + id * 262144, 65536);
+          workers[id].postMessage({ dataSab, sharedCapacity });
+        }
+        while (Atomics.load(control, 5) < NUM_WORKERS) {}
       }
     }
+    function allocShared(TypedConstructor, length) {
+      ensureParallelPool(length);
+      return new TypedConstructor(dataSab, 0, length);
+    }
+
     function dispatchWorkers(taskType, length, passShift = 0, restoreSign = 0, direction = 0, typeMode = 0) {
       Atomics.store(control, 1, taskType);
       Atomics.store(control, 2, length);
@@ -163,14 +271,32 @@ if (!isMainThread) {
       Atomics.add(control, 0, 1);
       Atomics.notify(control, 0);
 
-      while (Atomics.load(control, 5) < NUM_WORKERS) {
-        Atomics.wait(control, 5, Atomics.load(control, 5));
-      }
+      while (Atomics.load(control, 5) < NUM_WORKERS) {}
     }
 
     function computeGlobalPrefixSums16(length, sampleBucket) {
       let runningOffset = 0;
       let sampleTotal = 0;
+
+      if (NUM_WORKERS === 6) {
+        const h0 = workerHistViews[0];
+        const h1 = workerHistViews[1];
+        const h2 = workerHistViews[2];
+        const h3 = workerHistViews[3];
+        const h4 = workerHistViews[4];
+        const h5 = workerHistViews[5];
+
+        for (let b = 0; b < 65536; b++) {
+          const c0 = h0[b]; h0[b] = runningOffset; runningOffset += c0;
+          const c1 = h1[b]; h1[b] = runningOffset; runningOffset += c1;
+          const c2 = h2[b]; h2[b] = runningOffset; runningOffset += c2;
+          const c3 = h3[b]; h3[b] = runningOffset; runningOffset += c3;
+          const c4 = h4[b]; h4[b] = runningOffset; runningOffset += c4;
+          const c5 = h5[b]; h5[b] = runningOffset; runningOffset += c5;
+          if (b === sampleBucket) sampleTotal = c0 + c1 + c2 + c3 + c4 + c5;
+        }
+        return sampleTotal === length;
+      }
 
       for (let bucket = 0; bucket < 65536; bucket++) {
         let bucketSum = 0;
@@ -240,9 +366,9 @@ if (!isMainThread) {
 
       ensureSingleCapacity(length);
 
-      const sourceTyped = inPlace ? input : new TypedConstructor(input);
-      const sourceBits = new Uint32Array(sourceTyped.buffer, sourceTyped.byteOffset, length);
-      const destBits = singleOutBuffer;
+      const sourceBits = singleWorkBuffer.subarray(0, length);
+      sourceBits.set(new Uint32Array(input.buffer, input.byteOffset, length));
+      const destBits = singleOutBuffer.subarray(0, length);
 
       histLow.fill(0);
       histHigh.fill(0);
@@ -288,47 +414,49 @@ if (!isMainThread) {
       }
 
       let curSrc = sourceBits;
+      let curDst = destBits;
+
       if (!skipLow) {
         for (let i = 0; i < length; i++) {
           const b = curSrc[i];
-          singleWorkBuffer[histLow[b & 0xffff]++] = b;
+          curDst[histLow[b & 0xffff]++] = b;
         }
-        curSrc = singleWorkBuffer;
+        curSrc = destBits;
+        curDst = sourceBits;
       }
 
       if (!skipHigh) {
         if (typeMode === 0) {
           for (let i = 0; i < length; i++) {
             const b = curSrc[i];
-            destBits[histHigh[b >>> 16]++] = b ^ ((b & 0x80000000) ? 0x80000000 : 0xffffffff);
+            curDst[histHigh[b >>> 16]++] = b ^ ((b & 0x80000000) ? 0x80000000 : 0xffffffff);
           }
         } else if (typeMode === 1) {
           for (let i = 0; i < length; i++) {
             const b = curSrc[i];
-            destBits[histHigh[b >>> 16]++] = b ^ 0x80000000;
+            curDst[histHigh[b >>> 16]++] = b ^ 0x80000000;
           }
         } else {
           for (let i = 0; i < length; i++) {
             const b = curSrc[i];
-            destBits[histHigh[b >>> 16]++] = b;
+            curDst[histHigh[b >>> 16]++] = b;
           }
         }
-      } else {
+        curSrc = curDst;
+      } else if (typeMode !== 2) {
         if (typeMode === 0) {
           for (let i = 0; i < length; i++) {
             const b = curSrc[i];
-            destBits[i] = b ^ ((b & 0x80000000) ? 0x80000000 : 0xffffffff);
-          }
-        } else if (typeMode === 1) {
-          for (let i = 0; i < length; i++) {
-            destBits[i] = curSrc[i] ^ 0x80000000;
+            curSrc[i] = b ^ ((b & 0x80000000) ? 0x80000000 : 0xffffffff);
           }
         } else {
-          destBits.set(curSrc.subarray(0, length));
+          for (let i = 0; i < length; i++) {
+            curSrc[i] ^= 0x80000000;
+          }
         }
       }
 
-      const resultView = new TypedConstructor(destBits.buffer, 0, length);
+      const resultView = new TypedConstructor(curSrc.buffer, curSrc.byteOffset, length);
       if (inPlace) {
         input.set(resultView);
         return input;
@@ -350,7 +478,10 @@ if (!isMainThread) {
       ensureParallelPool(length);
 
       const TypedConstructor = input.constructor;
-      new TypedConstructor(dataSab, 0, length).set(input);
+      const isZeroCopy = input.buffer === dataSab && input.byteOffset === 0;
+      if (!isZeroCopy) {
+        new TypedConstructor(dataSab, 0, length).set(input);
+      }
 
       const firstRaw = new Uint32Array(dataSab, 0, 1)[0];
       let firstFlipped = firstRaw;
@@ -380,9 +511,13 @@ if (!isMainThread) {
         dispatchWorkers(4, length, 0, 1, activeDirection, typeMode);
       }
 
-      const resultView = new TypedConstructor(dataSab, activeDirection === 0 ? 0 : length * 4, length);
+      const resultOffset = activeDirection === 0 ? 0 : sharedCapacity * 4;
+      const resultView = new TypedConstructor(dataSab, resultOffset, length);
+
       if (inPlace) {
-        input.set(resultView);
+        if (!isZeroCopy || activeDirection === 1) {
+          input.set(resultView);
+        }
         return input;
       }
       return new TypedConstructor(resultView);
@@ -392,7 +527,7 @@ if (!isMainThread) {
       ensureParallelPool(maxSize);
     }
 
-    return { sort, sortSync, warmupParallel, SMALL_THRESHOLD, PARALLEL_THRESHOLD };
+    return { sort, sortSync, allocShared, warmupParallel, SMALL_THRESHOLD, PARALLEL_THRESHOLD };
   })();
 
   module.exports = { StopwatchSort };

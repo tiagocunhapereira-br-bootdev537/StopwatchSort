@@ -1,0 +1,23 @@
+{
+  "name": "stopwatch-sort",
+  "version": "1.0.0",
+  "description": "A hybrid, multi-core, L1/L2 cache-aligned radix-rank scatter sorting algorithm for Node.js.",
+  "main": "stopwatchSort.js",
+  "types": "stopwatchSort.d.ts",
+  "scripts": {
+    "benchmark": "node benchmarkStopwatchSort.js"
+  },
+  "keywords": [
+    "sorting",
+    "radix-sort",
+    "parallel",
+    "worker-threads",
+    "sharedarraybuffer",
+    "float32array",
+    "performance"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=16.0.0"
+  }
+}
